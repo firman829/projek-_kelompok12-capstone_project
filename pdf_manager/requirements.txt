@@ -1,0 +1,8 @@
+pymupdf
+chromadb
+fastapi
+pdfplumber
+pypdf[image]
+rapidocr-onnxruntime
+python-multipart
+uvicorn[standard]

@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<meta name="theme-color" content="#f3f5ef">
+	<title>PDF Manager</title>
+	<link rel="preconnect" href="https://fonts.googleapis.com">
+	<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+	<link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+	<link rel="stylesheet" href="style.css">
+</head>
+<body>
+	<main class="workspace">
+		<header class="topbar">
+			<a class="brand" href="/" aria-label="PDF Manager beranda">
+				<span class="brand-mark" aria-hidden="true">P</span>
+				<span>PDF<span class="brand-light">/</span>Manager</span>
+			</a>
+			<div class="database-state"><span class="state-dot"></span><span id="database-count">Memeriksa database...</span></div>
+		</header>
+
+		<section class="intro" aria-labelledby="page-title">
+			<p class="eyebrow">EKSTRAKSI DOKUMEN</p>
+			<h1 id="page-title">Masukkan PDF.<br><span>Temukan isinya.</span></h1>
+			<p class="intro-copy">Teks, tabel, tulisan pada scan, dan gambar diproses per halaman. Snapshot halaman juga disimpan sebagai arsip visual.</p>
+		</section>
+
+		<section class="upload-panel" aria-label="Unggah PDF">
+			<form id="upload-form">
+				<label class="drop-zone" id="drop-zone" for="pdf-file">
+					<input id="pdf-file" name="file" type="file" accept="application/pdf,.pdf" required>
+					<span class="upload-icon" aria-hidden="true">
+						<svg viewBox="0 0 24 24" fill="none"><path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M5 14.5v3A2.5 2.5 0 0 0 7.5 20h9a2.5 2.5 0 0 0 2.5-2.5v-3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+					</span>
+					<span class="drop-title" id="file-label">Pilih PDF untuk diproses</span>
+					<span class="drop-hint">atau tarik file ke area ini</span>
+					<span class="file-note">TEKS · TABEL · OCR · GAMBAR · SNAPSHOT HALAMAN · MAKSIMUM 50 MB</span>
+				</label>
+				<button class="submit-button" id="submit-button" type="submit" disabled>
+					<span id="button-label">Ekstrak dan simpan</span>
+					<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+				</button>
+			</form>
+		</section>
+
+		<section class="result" id="result" aria-live="polite" hidden>
+			<div class="result-heading">
+				<div><p class="eyebrow">HASIL PEMROSESAN</p><h2 id="result-title">PDF tersimpan</h2></div>
+				<span class="page-badge" id="page-badge"></span>
+			</div>
+			<div id="preview-list" class="preview-list"></div>
+			<div id="image-preview-list" class="image-preview-list"></div>
+			<div id="page-preview-list" class="page-preview-list"></div>
+		</section>
+
+		<section class="documents-section" aria-labelledby="documents-title">
+			<div class="documents-heading">
+				<div><p class="eyebrow">ARSIP LOKAL</p><h2 id="documents-title">PDF tersimpan</h2></div>
+				<span class="document-total" id="document-total">0 dokumen</span>
+			</div>
+			<div id="documents-list" class="documents-list" aria-live="polite">
+				<p class="empty-state">Memuat dokumen...</p>
+			</div>
+		</section>
+		<p class="footnote">Dokumen tersimpan lokal di <code>storage/pdf</code>, <code>storage/images</code>, dan <code>storage/pages</code> · indeks di <code>chroma_db</code></p>
+	</main>
+	<script src="script.js"></script>
+</body>
+</html>
