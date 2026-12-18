@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Keyboard,
   KeyboardAvoidingView,
+  Linking,
   Platform,
   Pressable,
   ScrollView,
@@ -19,9 +20,14 @@ import { CameraView, useCameraPermissions } from 'expo-camera';
 import { SymbolView } from 'expo-symbols';
 
 import {
-  getMockPhotoQuestionAnswer,
-  getMockPlantAnswer,
-} from '@/data/mock-plants';
+  askPlantAssistant,
+  fetchBackendHealth,
+  resolveDefaultApiUrl,
+  type ChatHistoryItem,
+  type HealthResponse,
+  type PlantIdentification,
+  type SourceCitation,
+} from '@/services/rag-api';
 import { useCameraOverlay } from '@/components/camera-overlay-context';
 
 type Message = {
@@ -30,18 +36,25 @@ type Message = {
   text: string;
   source?: 'text' | 'camera' | 'upload';
   imageUri?: string;
+  identification?: PlantIdentification | null;
+  sources?: SourceCitation[];
+  model?: string;
+  ragUsed?: boolean;
+  warning?: string | null;
+  isError?: boolean;
 };
 
 const quickQuestions = [
-  'Apa manfaat jahe?',
-  'Cara memakai daun sirih?',
-  'Apakah kunyit aman?',
+  'Identifikasi & khasiat daun sirih',
+  'Apa manfaat kunyit dan cara mengolahnya?',
+  'Khasiat daun sambiloto untuk kesehatan?',
+  'Perhatian konsumsi jahe untuk lambung?',
 ];
 
 const welcomeMessage: Message = {
   id: 'welcome',
   role: 'assistant',
-  text: 'Halo! Aku Ramu, teman belajarmu tentang tanaman obat. Tanyakan tanaman yang ingin kamu kenali, atau kirim foto daunnya.',
+  text: 'Halo! Aku Ramu, asisten identifikasi tanaman obat Nusantara dan tanya jawab khasiat berbasis Retrieval-Augmented Generation (RAG). Potret atau unggah foto daun, atau ajukan pertanyaan seputar tanaman obat dari koleksi PDF.',
 };
 
 const iconNames = {
@@ -100,12 +113,53 @@ export default function HomeScreen() {
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [cameraAttempt, setCameraAttempt] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
+  const [apiBaseUrl, setApiBaseUrl] = useState<string>(() => resolveDefaultApiUrl());
+  const [apiUrlDraft, setApiUrlDraft] = useState<string>(() => resolveDefaultApiUrl());
+  const [showServerConfig, setShowServerConfig] = useState(false);
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [healthError, setHealthError] = useState<string | null>(null);
+  const [isCheckingHealth, setIsCheckingHealth] = useState(false);
   const scrollRef = useRef<ScrollViewInstance | null>(null);
   const cameraRef = useRef<CameraView>(null);
-  const responseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const keyboardScrollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [cameraPermission, requestCameraPermission] = useCameraPermissions();
   const { isCameraOpen, setIsCameraOpen } = useCameraOverlay();
+
+  const refreshHealth = useCallback(async (targetUrl: string) => {
+    setIsCheckingHealth(true);
+    try {
+      const data = await fetchBackendHealth(targetUrl);
+      setHealth(data);
+      setHealthError(null);
+    } catch (error) {
+      setHealth(null);
+      setHealthError(
+        error instanceof Error ? error.message : 'Backend RAG belum terjangkau.',
+      );
+    } finally {
+      setIsCheckingHealth(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    let isActive = true;
+    fetchBackendHealth(apiBaseUrl)
+      .then((data) => {
+        if (!isActive) return;
+        setHealth(data);
+        setHealthError(null);
+      })
+      .catch((error) => {
+        if (!isActive) return;
+        setHealth(null);
+        setHealthError(
+          error instanceof Error ? error.message : 'Backend RAG belum terjangkau.',
+        );
+      });
+    return () => {
+      isActive = false;
+    };
+  }, [apiBaseUrl]);
 
   useEffect(() => {
     if (Platform.OS !== 'web') {
@@ -142,25 +196,27 @@ export default function HomeScreen() {
     };
   }, []);
 
-  useEffect(
-    () => () => {
-      if (responseTimer.current) {
-        clearTimeout(responseTimer.current);
-      }
-    },
-    [],
-  );
-
-  const sendMessage = (
+  const sendMessage = async (
     text: string,
     source: Message['source'] = 'text',
     imageUri?: string,
   ) => {
     const trimmedText =
-      text.trim() || (imageUri ? 'Apa yang bisa kamu jelaskan dari gambar ini?' : '');
+      text.trim() ||
+      (imageUri
+        ? 'Identifikasi daun tanaman obat ini dan jelaskan khasiat serta cara pengolahannya.'
+        : '');
     if ((!trimmedText && !imageUri) || isResponding) {
       return;
     }
+
+    const history: ChatHistoryItem[] = messages
+      .filter((item) => item.id !== 'welcome' && !item.isError)
+      .slice(-6)
+      .map((item) => ({
+        role: item.role,
+        content: item.text,
+      }));
 
     Keyboard.dismiss();
     setNotice(null);
@@ -179,21 +235,45 @@ export default function HomeScreen() {
     ]);
     setIsResponding(true);
 
-    responseTimer.current = setTimeout(() => {
-      const answer =
-        source === 'camera' || source === 'upload'
-          ? getMockPhotoQuestionAnswer(trimmedText)
-          : getMockPlantAnswer(trimmedText);
+    try {
+      const response = await askPlantAssistant({
+        question: trimmedText,
+        imageUri,
+        history,
+        baseUrl: apiBaseUrl,
+      });
       setMessages((current) => [
         ...current,
         {
           id: `assistant-${Date.now()}`,
           role: 'assistant',
-          text: answer,
+          text: response.answer,
+          identification: response.identification,
+          sources: response.sources,
+          model: response.model,
+          ragUsed: response.rag_used,
+          warning: response.warning,
         },
       ]);
+      refreshHealth(apiBaseUrl);
+    } catch (error) {
+      const message =
+        error instanceof Error
+          ? error.message
+          : 'Gagal terhubung ke backend RAG dan Ollama.';
+      setNotice(message);
+      setMessages((current) => [
+        ...current,
+        {
+          id: `assistant-error-${Date.now()}`,
+          role: 'assistant',
+          text: `Maaf, permintaan belum bisa diproses.\n\nDetail: ${message}\n\nPastikan backend FastAPI berjalan di ${apiBaseUrl}, Ollama aktif, dan model lfm3-omni sudah tersedia.`,
+          isError: true,
+        },
+      ]);
+    } finally {
       setIsResponding(false);
-    }, 550);
+    }
   };
   const submitDraft = () =>
     sendMessage(
@@ -445,13 +525,85 @@ export default function HomeScreen() {
           </View>
           <View style={styles.brandCopy}>
             <Text style={styles.brandName}>ramu</Text>
-            <Text style={styles.brandSubtitle}>TEMAN TANAMAN OBAT</Text>
+            <Text style={styles.brandSubtitle}>IDENTIFIKASI DAUN & RAG</Text>
           </View>
-          <View style={styles.onlinePill}>
-            <View style={styles.onlineDot} />
-            <Text style={styles.onlineText}>Siap membantu</Text>
-          </View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Periksa status backend RAG dan Ollama"
+            onPress={() => setShowServerConfig((prev) => !prev)}
+            style={({ pressed }) => [styles.onlinePill, pressed && styles.pressed]}>
+            <View
+              style={[
+                styles.onlineDot,
+                health?.status === 'ok'
+                  ? styles.dotOk
+                  : health
+                    ? styles.dotWarn
+                    : styles.dotOffline,
+              ]}
+            />
+            <Text style={styles.onlineText}>
+              {isCheckingHealth
+                ? 'Memeriksa...'
+                : health?.status === 'ok'
+                  ? `RAG · ${health.stored_pages} hal`
+                  : health
+                    ? 'Model belum siap'
+                    : 'Backend offline'}
+            </Text>
+          </Pressable>
         </View>
+
+        {showServerConfig && (
+          <View
+            style={[
+              styles.serverPanel,
+              { marginHorizontal: horizontalGutter },
+            ]}>
+            <View style={styles.serverPanelHeader}>
+              <Text style={styles.serverPanelTitle}>Status Integrasi Backend & Ollama</Text>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => refreshHealth(apiBaseUrl)}
+                style={({ pressed }) => [styles.refreshButton, pressed && styles.pressed]}>
+                <Text style={styles.refreshButtonText}>Segarkan</Text>
+              </Pressable>
+            </View>
+            <Text style={styles.serverPanelMessage}>
+              {health
+                ? health.message
+                : healthError || 'Tidak dapat menghubungi backend FastAPI.'}
+            </Text>
+            {health && (
+              <Text style={styles.serverPanelMeta}>
+                Model: {health.resolved_model || health.ollama_model} · PDF: {health.stored_documents} dokumen ({health.stored_pages} halaman)
+              </Text>
+            )}
+            <View style={styles.serverUrlRow}>
+              <TextInput
+                value={apiUrlDraft}
+                onChangeText={setApiUrlDraft}
+                placeholder="http://127.0.0.1:8001"
+                placeholderTextColor={palette.muted}
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={styles.serverUrlInput}
+              />
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => {
+                  const cleaned = apiUrlDraft.trim().replace(/\/+$/, '');
+                  if (cleaned) {
+                    setApiBaseUrl(cleaned);
+                    refreshHealth(cleaned);
+                  }
+                }}
+                style={({ pressed }) => [styles.serverSaveButton, pressed && styles.pressed]}>
+                <Text style={styles.serverSaveText}>Hubungkan</Text>
+              </Pressable>
+            </View>
+          </View>
+        )}
 
         <ScrollView
           ref={scrollRef}
@@ -468,17 +620,21 @@ export default function HomeScreen() {
                 <View style={styles.heroTopline}>
                   <View style={styles.demoBadge}>
                     <View style={styles.demoDot} />
-                    <Text style={styles.demoText}>MODE DEMO</Text>
+                    <Text style={styles.demoText}>
+                      {health?.status === 'ok'
+                        ? `RAG · ${health.stored_documents} PDF · LFM3-OMNI`
+                        : 'RAG · OLLAMA LFM3-OMNI'}
+                    </Text>
                   </View>
                   <Text style={styles.heroDecoration}>✳</Text>
                 </View>
-                <Text style={styles.heroTitle}>Kebaikan alam,{'\n'}lebih dekat.</Text>
+                <Text style={styles.heroTitle}>Identifikasi daun,{'\n'}pahami khasiatnya.</Text>
                 <Text style={styles.heroDescription}>
-                  Kenali tanaman herbal dan cara pemanfaatannya dengan bijak.
+                  Kenali tanaman obat Nusantara dari citra daun dan tanyakan khasiat serta pengolahannya berbasis dokumen PDF.
                 </Text>
                 <View style={styles.heroFooter}>
                   <View style={styles.heroDivider} />
-                  <Text style={styles.heroCaption}>TANYA · FOTO</Text>
+                  <Text style={styles.heroCaption}>CITRA DAUN · RAG · LFM3-OMNI</Text>
                 </View>
               </View>
 
@@ -519,7 +675,7 @@ export default function HomeScreen() {
             <View style={styles.conversationHeading}>
               <Text style={styles.sectionTitle}>Percakapan</Text>
               <View style={styles.mockLabel}>
-                <Text style={styles.mockLabelText}>JAWABAN MOCK</Text>
+                <Text style={styles.mockLabelText}>RAG · LFM3-OMNI</Text>
               </View>
             </View>
             {messages.map((message) => (
@@ -561,11 +717,63 @@ export default function HomeScreen() {
                         message.role === 'user' && styles.userSourceLabel,
                       ]}>
                       {message.source === 'camera'
-                        ? 'FOTO DARI KAMERA'
+                        ? 'CITRA DAUN DARI KAMERA'
                         : message.source === 'upload'
-                          ? 'FOTO DARI GALERI'
+                          ? 'CITRA DAUN DARI GALERI'
                           : 'PERTANYAAN SUARA'}
                     </Text>
+                  )}
+                  {message.identification && (
+                    <View style={styles.identCard}>
+                      <View style={styles.identHeader}>
+                        <View style={styles.identTitleWrap}>
+                          <Text style={styles.identName}>
+                            {message.identification.nama_umum}
+                          </Text>
+                          {message.identification.nama_latin !== '-' && (
+                            <Text style={styles.identLatin}>
+                              Nama ilmiah: {message.identification.nama_latin}
+                            </Text>
+                          )}
+                          {message.identification.famili !== '-' && (
+                            <Text style={styles.identLatin}>
+                              Keluarga tanaman: {message.identification.famili}
+                            </Text>
+                          )}
+                        </View>
+                        <View style={styles.confidencePill}>
+                          <Text style={styles.confidenceText}>
+                            {message.identification.keyakinan === 'tidak_diketahui'
+                              ? 'BELUM PASTI'
+                              : `KEYAKINAN ${message.identification.keyakinan.toUpperCase()}`}
+                          </Text>
+                        </View>
+                      </View>
+                      {message.identification.ciri_daun !== '-' && (
+                        <Text style={styles.identRow}>
+                          <Text style={styles.identLabel}>Ciri yang terlihat: </Text>
+                          {message.identification.ciri_daun}
+                        </Text>
+                      )}
+                      {message.identification.khasiat_utama !== '-' && (
+                        <Text style={styles.identRow}>
+                          <Text style={styles.identLabel}>Kegunaan: </Text>
+                          {message.identification.khasiat_utama}
+                        </Text>
+                      )}
+                      {message.identification.cara_pengolahan !== '-' && (
+                        <Text style={styles.identRow}>
+                          <Text style={styles.identLabel}>Cara yang tercatat: </Text>
+                          {message.identification.cara_pengolahan}
+                        </Text>
+                      )}
+                      {message.identification.perhatian !== '-' && (
+                        <Text style={styles.identRow}>
+                          <Text style={styles.identLabel}>Perhatian: </Text>
+                          {message.identification.perhatian}
+                        </Text>
+                      )}
+                    </View>
                   )}
                   <Text
                     style={[
@@ -574,6 +782,48 @@ export default function HomeScreen() {
                     ]}>
                     {message.text}
                   </Text>
+                  {message.warning && (
+                    <View style={styles.warningPill}>
+                      <Text style={styles.warningText}>{message.warning}</Text>
+                    </View>
+                  )}
+                  {message.sources && message.sources.length > 0 && (
+                    <View style={styles.sourcesSection}>
+                      <Text style={styles.sourcesHeading}>
+                        RUJUKAN PDF
+                      </Text>
+                      {message.sources.map((src) => (
+                        <Pressable
+                          key={`${src.document_id}-${src.page}`}
+                          accessibilityRole="button"
+                          accessibilityLabel={`Buka ${src.filename}, halaman ${src.page}`}
+                          disabled={!src.snapshot_url}
+                          onPress={() => {
+                            if (src.snapshot_url) {
+                              Linking.openURL(`${apiBaseUrl}${src.snapshot_url}`);
+                            }
+                          }}
+                          style={({ pressed }) => [
+                            styles.sourceCard,
+                            pressed && styles.pressed,
+                          ]}>
+                          <View style={styles.sourceCardTop}>
+                            <Text style={styles.sourceFilename} numberOfLines={1}>
+                              {src.filename.replace(/_/g, ' ')}
+                            </Text>
+                            <Text style={styles.sourcePage}>
+                              Halaman {src.page}
+                            </Text>
+                          </View>
+                          <Text style={styles.sourceAction}>
+                            {src.snapshot_url
+                              ? 'Ketuk untuk melihat halaman PDF'
+                              : 'Halaman rujukan'}
+                          </Text>
+                        </Pressable>
+                      ))}
+                    </View>
+                  )}
                 </View>
               </View>
             ))}
@@ -693,7 +943,7 @@ export default function HomeScreen() {
             </View>
           </View>
           <Text style={styles.disclaimer}>
-            Jawaban demo untuk edukasi, bukan pengganti saran tenaga kesehatan.
+            Hasil identifikasi citra daun & RAG (lfm3-omni) bersifat edukasi, bukan pengganti saran tenaga kesehatan.
           </Text>
         </View>
       </KeyboardAvoidingView>
@@ -995,10 +1245,91 @@ const styles = StyleSheet.create({
     borderRadius: 3,
     backgroundColor: palette.leaf,
   },
+  dotOk: {
+    backgroundColor: palette.leaf,
+  },
+  dotWarn: {
+    backgroundColor: palette.amber,
+  },
+  dotOffline: {
+    backgroundColor: palette.alert,
+  },
   onlineText: {
     fontSize: 10,
     color: palette.forest,
     fontWeight: '600',
+  },
+  serverPanel: {
+    marginTop: 8,
+    marginBottom: 4,
+    padding: 12,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#DCE4D7',
+    backgroundColor: palette.white,
+    gap: 6,
+  },
+  serverPanelHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  serverPanelTitle: {
+    color: palette.ink,
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  refreshButton: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 10,
+    backgroundColor: palette.paleLeaf,
+  },
+  refreshButtonText: {
+    color: palette.forest,
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  serverPanelMessage: {
+    color: palette.ink,
+    fontSize: 11,
+    lineHeight: 16,
+  },
+  serverPanelMeta: {
+    color: palette.muted,
+    fontSize: 10,
+    fontWeight: '600',
+  },
+  serverUrlRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginTop: 2,
+  },
+  serverUrlInput: {
+    flex: 1,
+    minHeight: 36,
+    paddingHorizontal: 10,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: palette.line,
+    backgroundColor: palette.cream,
+    color: palette.ink,
+    fontSize: 11,
+  },
+  serverSaveButton: {
+    minHeight: 36,
+    paddingHorizontal: 12,
+    borderRadius: 10,
+    backgroundColor: palette.forest,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  serverSaveText: {
+    color: palette.white,
+    fontSize: 11,
+    fontWeight: '700',
   },
   scroll: {
     flex: 1,
@@ -1206,6 +1537,114 @@ const styles = StyleSheet.create({
   },
   userMessageText: {
     color: palette.white,
+  },
+  identCard: {
+    marginBottom: 10,
+    padding: 10,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#DCE6D6',
+    backgroundColor: '#F5F8F1',
+    gap: 5,
+  },
+  identHeader: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: 8,
+    marginBottom: 2,
+  },
+  identTitleWrap: {
+    flex: 1,
+  },
+  identName: {
+    color: palette.forest,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  identLatin: {
+    color: palette.muted,
+    fontSize: 10,
+    fontStyle: 'italic',
+    marginTop: 1,
+  },
+  confidencePill: {
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: 8,
+    backgroundColor: palette.paleLeaf,
+  },
+  confidenceText: {
+    color: palette.forest,
+    fontSize: 8,
+    fontWeight: '700',
+    letterSpacing: 0.6,
+  },
+  identRow: {
+    color: palette.ink,
+    fontSize: 11,
+    lineHeight: 16,
+  },
+  identLabel: {
+    fontWeight: '700',
+    color: palette.deepForest,
+  },
+  warningPill: {
+    marginTop: 8,
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+    borderRadius: 9,
+    backgroundColor: '#FAF3E4',
+    borderWidth: 1,
+    borderColor: '#EBD9B2',
+  },
+  warningText: {
+    color: '#7B561B',
+    fontSize: 10,
+    lineHeight: 14,
+  },
+  sourcesSection: {
+    marginTop: 10,
+    paddingTop: 8,
+    borderTopWidth: 1,
+    borderTopColor: palette.line,
+    gap: 6,
+  },
+  sourcesHeading: {
+    color: palette.muted,
+    fontSize: 8,
+    fontWeight: '700',
+    letterSpacing: 0.9,
+  },
+  sourceCard: {
+    padding: 8,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#E3EAE0',
+    backgroundColor: '#FAFBF8',
+    gap: 3,
+  },
+  sourceCardTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  sourceFilename: {
+    flex: 1,
+    color: palette.forest,
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  sourcePage: {
+    color: palette.leaf,
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  sourceAction: {
+    color: palette.muted,
+    fontSize: 10,
+    lineHeight: 14,
   },
   typingBubble: {
     flexDirection: 'row',
